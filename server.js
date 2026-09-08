@@ -1,5 +1,5 @@
 ﻿/*
-SHADOWCHAT SERVER â€“ UPDATED STABLE RELAY
+SHADOWCHAT SERVER — UPDATED STABLE RELAY
 For Render / Node 18+
 ====================================================== */
 
