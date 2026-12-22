@@ -42,6 +42,10 @@ const sessions = new Map();
 const groups = new Map();
 // groupId -> { owner, members: [] }
 
+const randomQueue = [];
+const blockedUsers = new Map();
+const rateLimits = new Map();
+
 /* ================= UTIL ================= */
 
 function generateSessionId() {
@@ -69,6 +73,81 @@ if (user) safeSend(user.socket, payload);
 });
 }
 
+function broadcastRandomCount() {
+const count = randomQueue.filter((userId) => users.has(userId)).length;
+users.forEach((user) => safeSend(user.socket, { type: "random-count", count }));
+}
+
+function removeFromRandomQueue(userId) {
+const index = randomQueue.indexOf(userId);
+if (index === -1) return false;
+randomQueue.splice(index, 1);
+return true;
+}
+
+function isBlocked(userId, targetId) {
+return Boolean(blockedUsers.get(userId)?.has(targetId) || blockedUsers.get(targetId)?.has(userId));
+}
+
+function allowAction(userId, action, limit, windowMs) {
+const now = Date.now();
+const key = `${userId}:${action}`;
+const recent = (rateLimits.get(key) || []).filter((time) => now - time < windowMs);
+if (recent.length >= limit) {
+rateLimits.set(key, recent);
+return false;
+}
+recent.push(now);
+rateLimits.set(key, recent);
+return true;
+}
+
+function matchRandomQueue() {
+for (let firstIndex = 0; firstIndex < randomQueue.length; firstIndex += 1) {
+  const firstId = randomQueue[firstIndex];
+  if (!users.has(firstId)) {
+    randomQueue.splice(firstIndex, 1);
+    firstIndex -= 1;
+    continue;
+  }
+  for (let secondIndex = firstIndex + 1; secondIndex < randomQueue.length; secondIndex += 1) {
+    const secondId = randomQueue[secondIndex];
+    if (!users.has(secondId)) {
+      randomQueue.splice(secondIndex, 1);
+      secondIndex -= 1;
+      continue;
+    }
+    if (isBlocked(firstId, secondId)) continue;
+
+    randomQueue.splice(secondIndex, 1);
+    randomQueue.splice(firstIndex, 1);
+    const sessionId = generateSessionId();
+    sessions.set(sessionId, { users: [firstId, secondId], random: true });
+    const firstUser = users.get(firstId);
+    const secondUser = users.get(secondId);
+    safeSend(firstUser.socket, {
+      type: "chat-start",
+      sessionId,
+      peerId: secondId,
+      peerName: secondUser.name || "User",
+      peerAvatar: secondUser.avatar,
+      isRandom: true
+    });
+    safeSend(secondUser.socket, {
+      type: "chat-start",
+      sessionId,
+      peerId: firstId,
+      peerName: firstUser.name || "User",
+      peerAvatar: firstUser.avatar,
+      isRandom: true
+    });
+    firstIndex -= 1;
+    break;
+  }
+}
+broadcastRandomCount();
+}
+
 /* ================= CONNECTION ================= */
 
 wss.on("connection", (ws) => {
@@ -91,6 +170,10 @@ switch (data.type) {
     const { userId, name, avatar } = data;
     if (!userId) return;
 
+    const previousUser = users.get(userId);
+    if (previousUser && previousUser.socket !== ws) {
+      safeSend(previousUser.socket, { type: "suspicious-login" });
+    }
     currentUserId = userId;
     users.set(userId, {
       socket: ws,
@@ -99,13 +182,73 @@ switch (data.type) {
     });
 
     safeSend(ws, { type: "hello-ack", ok: true });
+    broadcastRandomCount();
     console.log("Registered:", userId);
+    break;
+  }
+
+  case "random-join": {
+    const { userId } = data;
+    if (!currentUserId || userId !== currentUserId || users.get(userId)?.socket !== ws) return;
+    if (!allowAction(userId, "random-join", 10, 60_000)) {
+      safeSend(ws, { type: "random-unavailable", message: "Too many search attempts. Please wait a minute and try again." });
+      return;
+    }
+    const activeRandom = Array.from(sessions.values()).some((session) => session.random && session.users.includes(userId));
+    if (activeRandom) return;
+    if (!randomQueue.includes(userId)) randomQueue.push(userId);
+    safeSend(ws, { type: "random-queued", message: "Searching for another opted-in user…" });
+    matchRandomQueue();
+    break;
+  }
+
+  case "random-cancel": {
+    const { userId } = data;
+    if (!currentUserId || userId !== currentUserId || users.get(userId)?.socket !== ws) return;
+    if (removeFromRandomQueue(userId)) {
+      safeSend(ws, { type: "random-cancelled" });
+      broadcastRandomCount();
+    }
+    break;
+  }
+
+  case "random-next": {
+    const { userId } = data;
+    if (!currentUserId || userId !== currentUserId || users.get(userId)?.socket !== ws) return;
+    if (!allowAction(userId, "random-next", 10, 60_000)) {
+      safeSend(ws, { type: "random-unavailable", message: "Too many skip attempts. Please wait a minute and try again." });
+      return;
+    }
+    for (const [sessionId, session] of sessions.entries()) {
+      if (!session.random || !session.users.includes(userId)) continue;
+      const peerId = session.users.find((id) => id !== userId);
+      sessions.delete(sessionId);
+      safeSend(ws, { type: "session-ended", sessionId });
+      if (peerId && users.has(peerId)) safeSend(users.get(peerId).socket, { type: "random-peer-left", sessionId });
+      break;
+    }
+    if (!randomQueue.includes(userId)) randomQueue.push(userId);
+    safeSend(ws, { type: "random-queued", message: "Finding your next match…" });
+    matchRandomQueue();
     break;
   }
 
   /* ========== REQUEST CHAT ========== */
   case "request-chat": {
     const { fromId, toId } = data;
+    if (!currentUserId || fromId !== currentUserId || users.get(fromId)?.socket !== ws) return;
+    if (!allowAction(fromId, `request-chat:${toId}`, 3, 60_000)) {
+      safeSend(ws, { type: "request-failed", reason: "Repeated requests to the same user are limited. Try again later." });
+      return;
+    }
+    if (!allowAction(fromId, "request-chat", 8, 60_000)) {
+      safeSend(ws, { type: "request-failed", reason: "Too many connection requests. Please wait before trying again." });
+      return;
+    }
+    if (isBlocked(fromId, toId)) {
+      safeSend(ws, { type: "request-failed", reason: "This user is unavailable." });
+      return;
+    }
     const target = users.get(toId);
 
     if (!target) {
@@ -126,9 +269,42 @@ switch (data.type) {
     break;
   }
 
+  case "block-user": {
+    const { userId, targetId } = data;
+    if (!currentUserId || userId !== currentUserId || users.get(userId)?.socket !== ws || !targetId || targetId === userId) return;
+    if (!blockedUsers.has(userId)) blockedUsers.set(userId, new Set());
+    blockedUsers.get(userId).add(targetId);
+    for (const [sessionId, session] of sessions.entries()) {
+      if (!session.users.includes(userId) || !session.users.includes(targetId)) continue;
+      sessions.delete(sessionId);
+      safeSend(ws, { type: "session-ended", sessionId });
+      const target = users.get(targetId);
+      if (target) safeSend(target.socket, { type: "session-ended", sessionId });
+    }
+    safeSend(ws, { type: "user-blocked", targetId });
+    break;
+  }
+
+  case "report-user": {
+    const { userId, targetId, reason } = data;
+    if (!currentUserId || userId !== currentUserId || users.get(userId)?.socket !== ws || !targetId || targetId === userId) return;
+    if (!allowAction(userId, "report-user", 10, 24 * 60 * 60 * 1000)) {
+      safeSend(ws, { type: "error", message: "Report limit reached. Try again later." });
+      return;
+    }
+    console.warn("Safety report received:", { reporterId: userId, targetId, reason: String(reason || "").slice(0, 300) });
+    safeSend(ws, { type: "user-reported", targetId });
+    break;
+  }
+
   /* ========== RESPONSE CHAT ========== */
   case "response-chat": {
     const { fromId, toId, accept } = data;
+    if (!currentUserId || fromId !== currentUserId || users.get(fromId)?.socket !== ws) return;
+    if (accept && isBlocked(fromId, toId)) {
+      safeSend(ws, { type: "request-failed", reason: "This user is unavailable." });
+      return;
+    }
 
     if (!accept) {
       // Handle Rejection
@@ -277,7 +453,11 @@ switch (data.type) {
     const { sessionId, fromId, text, selfDestruct, expiresAt } = data;
     const msgId = data.msgId || Date.now();
 
-    if (!sessions.has(sessionId)) return;
+    if (!sessions.has(sessionId) || !currentUserId || fromId !== currentUserId || users.get(fromId)?.socket !== ws || !sessions.get(sessionId).users.includes(fromId)) return;
+    if (!allowAction(fromId, "message", 100, 10_000)) {
+      safeSend(ws, { type: "error", message: "Message rate limit reached. Please slow down." });
+      return;
+    }
 
     const payload = {
       type: "message",
@@ -419,7 +599,11 @@ switch (data.type) {
   case "group-message": {
     const { groupId, fromId, text, selfDestruct, expiresAt, msgId } = data;
     const group = groups.get(groupId);
-    if (!group) return;
+    if (!group || !currentUserId || fromId !== currentUserId || users.get(fromId)?.socket !== ws || !group.members.includes(fromId)) return;
+    if (!allowAction(fromId, "message", 100, 10_000)) {
+      safeSend(ws, { type: "error", message: "Message rate limit reached. Please slow down." });
+      return;
+    }
 
     const payload = {
       type: "group-message",
@@ -452,6 +636,35 @@ switch (data.type) {
     break;
   }
 
+  case "group-invite": {
+    const { fromId, targetId, groupId, groupName, inviteId } = data;
+    const group = groups.get(groupId);
+    if (!currentUserId || fromId !== currentUserId || users.get(fromId)?.socket !== ws || !group || !group.members.includes(fromId)) return;
+    if (!allowAction(fromId, "group-invite", 10, 60_000)) {
+      safeSend(ws, { type: "error", message: "Too many group invitations. Please wait before trying again." });
+      return;
+    }
+    if (isBlocked(fromId, targetId)) {
+      safeSend(ws, { type: "error", message: "This user is unavailable." });
+      return;
+    }
+    const target = users.get(targetId);
+    if (!target) {
+      safeSend(ws, { type: "error", message: "User is not online." });
+      return;
+    }
+    safeSend(target.socket, {
+      type: "group-invitation",
+      fromId,
+      fromName: users.get(fromId)?.name || "User",
+      groupId,
+      groupName: groupName || group.name,
+      inviteId
+    });
+    safeSend(ws, { type: "group-invite-sent", targetId });
+    break;
+  }
+
 }
 });
 
@@ -464,14 +677,22 @@ const user = users.get(currentUserId);
   // This prevents deleting the user if they quickly reconnected (page refresh)
   if (user && user.socket === ws) {
     users.delete(currentUserId);
+    removeFromRandomQueue(currentUserId);
 
     // Remove from sessions (P2P only)
     for (const [sid, session] of sessions.entries()) {
       if (session.users.includes(currentUserId)) {
-        broadcastToSession(sid, { type: "session-ended", sessionId: sid });
+        if (session.random) {
+          const peerId = session.users.find((id) => id !== currentUserId);
+          const peer = peerId && users.get(peerId);
+          if (peer) safeSend(peer.socket, { type: "random-peer-left", sessionId: sid });
+        } else {
+          broadcastToSession(sid, { type: "session-ended", sessionId: sid });
+        }
         sessions.delete(sid);
       }
     }
+    broadcastRandomCount();
     console.log("Disconnected:", currentUserId);
   }
 }
