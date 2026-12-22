@@ -9,6 +9,7 @@ const fs = require("fs");
 const path = require("path");
 
 const PORT = process.env.PORT || 10000;
+let totalMessagesRelayed = 0;
 
 const server = http.createServer((req, res) => {
 // Serve static files (HTML, CSS, JS)
@@ -18,6 +19,7 @@ let contentType = "text/html";
 
 if (ext === ".js") contentType = "text/javascript";
 else if (ext === ".css") contentType = "text/css";
+else if (ext === ".mp4") contentType = "video/mp4";
 
 fs.readFile(filePath, (err, content) => {
 if (err) {
@@ -38,6 +40,9 @@ const users = new Map();
 
 const sessions = new Map();
 // sessionId -> { users: [id1,id2] }
+
+const activeCalls = new Map();
+// sessionId -> { callerId, calleeId, callType, status }
 
 const groups = new Map();
 // groupId -> { owner, members: [] }
@@ -78,6 +83,19 @@ const count = randomQueue.filter((userId) => users.has(userId)).length;
 users.forEach((user) => safeSend(user.socket, { type: "random-count", count }));
 }
 
+function broadcastRelayStats() {
+const stats = {
+  type: "relay-stats",
+  activeUsers: users.size,
+  totalMessages: totalMessagesRelayed,
+  uptimeSeconds: Math.floor(process.uptime())
+};
+users.forEach((user) => safeSend(user.socket, stats));
+}
+
+const relayStatsTimer = setInterval(broadcastRelayStats, 15000);
+relayStatsTimer.unref();
+
 function removeFromRandomQueue(userId) {
 const index = randomQueue.indexOf(userId);
 if (index === -1) return false;
@@ -87,6 +105,10 @@ return true;
 
 function isBlocked(userId, targetId) {
 return Boolean(blockedUsers.get(userId)?.has(targetId) || blockedUsers.get(targetId)?.has(userId));
+}
+
+function isSessionSocket(session, userId, socket) {
+return Boolean(session && session.users.includes(userId) && session.members?.get(userId) === socket);
 }
 
 function allowAction(userId, action, limit, windowMs) {
@@ -122,9 +144,13 @@ for (let firstIndex = 0; firstIndex < randomQueue.length; firstIndex += 1) {
     randomQueue.splice(secondIndex, 1);
     randomQueue.splice(firstIndex, 1);
     const sessionId = generateSessionId();
-    sessions.set(sessionId, { users: [firstId, secondId], random: true });
     const firstUser = users.get(firstId);
     const secondUser = users.get(secondId);
+    sessions.set(sessionId, {
+      users: [firstId, secondId],
+      members: new Map([[firstId, firstUser.socket], [secondId, secondUser.socket]]),
+      random: true
+    });
     safeSend(firstUser.socket, {
       type: "chat-start",
       sessionId,
@@ -183,6 +209,7 @@ switch (data.type) {
 
     safeSend(ws, { type: "hello-ack", ok: true });
     broadcastRandomCount();
+    broadcastRelayStats();
     console.log("Registered:", userId);
     break;
   }
@@ -223,6 +250,7 @@ switch (data.type) {
       if (!session.random || !session.users.includes(userId)) continue;
       const peerId = session.users.find((id) => id !== userId);
       sessions.delete(sessionId);
+      activeCalls.delete(sessionId);
       safeSend(ws, { type: "session-ended", sessionId });
       if (peerId && users.has(peerId)) safeSend(users.get(peerId).socket, { type: "random-peer-left", sessionId });
       break;
@@ -277,6 +305,7 @@ switch (data.type) {
     for (const [sessionId, session] of sessions.entries()) {
       if (!session.users.includes(userId) || !session.users.includes(targetId)) continue;
       sessions.delete(sessionId);
+      activeCalls.delete(sessionId);
       safeSend(ws, { type: "session-ended", sessionId });
       const target = users.get(targetId);
       if (target) safeSend(target.socket, { type: "session-ended", sessionId });
@@ -322,12 +351,17 @@ switch (data.type) {
 
     const sessionId = generateSessionId();
 
-    sessions.set(sessionId, {
-      users: [fromId, toId],
-    });
-
     const userA = users.get(fromId);
     const userB = users.get(toId);
+    if (!userA || !userB) {
+      safeSend(ws, { type: "request-failed", reason: "A chat participant is no longer online." });
+      return;
+    }
+
+    sessions.set(sessionId, {
+      users: [fromId, toId],
+      members: new Map([[fromId, userA.socket], [toId, userB.socket]])
+    });
 
     if (userA)
       safeSend(userA.socket, {
@@ -353,20 +387,53 @@ switch (data.type) {
 
   /* ========== WEBRTC SIGNALING (VIDEO/AUDIO) ========== */
   case "signal": {
-    const { toId, signalData } = data;
+    const { sessionId, toId, signalData } = data;
     const target = users.get(toId);
+    const session = sessions.get(sessionId);
+    const call = activeCalls.get(sessionId);
+    const isSessionPeer = Boolean(
+      currentUserId &&
+      users.get(currentUserId)?.socket === ws &&
+      session &&
+      target &&
+      isSessionSocket(session, currentUserId, ws) &&
+      isSessionSocket(session, toId, target.socket) &&
+      !isBlocked(currentUserId, toId)
+    );
+    const allowedSignalTypes = new Set(["offer", "answer", "candidate", "call-ended"]);
+    if (!isSessionPeer || !signalData || !allowedSignalTypes.has(signalData.type) || !target) return;
+
+    if (signalData.type === "call-ended") {
+      const peerId = call && (call.callerId === currentUserId
+        ? call.calleeId
+        : call.calleeId === currentUserId
+          ? call.callerId
+          : null);
+      if (peerId === toId) {
+        activeCalls.delete(sessionId);
+        safeSend(target.socket, { type: "signal", sessionId, fromId: currentUserId, signalData });
+      }
+      return;
+    }
+
+    if (
+      !call ||
+      call.status !== "accepted" ||
+      !(
+        (call.callerId === currentUserId && call.calleeId === toId) ||
+        (call.calleeId === currentUserId && call.callerId === toId)
+      )
+    ) return;
+    if (signalData.type === "offer" && (call.callerId !== currentUserId || signalData.callType !== call.callType)) return;
+    if (signalData.type === "answer" && call.calleeId !== currentUserId) return;
 
     if (target) {
       safeSend(target.socket, {
         type: "signal",
+        sessionId,
         fromId: currentUserId,
         signalData,
       });
-      } else {
-        safeSend(ws, {
-          type: "error",
-          message: "Peer is offline. Call cannot be completed."
-        });
     }
     break;
   }
@@ -408,18 +475,81 @@ switch (data.type) {
 
   /* ========== ADVANCED CALL SIGNALING ========== */
   case "call-request": {
-    const { toId, callType } = data;
+    const { sessionId, toId, callType } = data;
     const target = users.get(toId);
-    if (target) {
-      safeSend(target.socket, { type: "call-request", fromId: currentUserId, fromName: users.get(currentUserId)?.name, callType });
+    const session = sessions.get(sessionId);
+    if (
+      !currentUserId ||
+      users.get(currentUserId)?.socket !== ws ||
+      !session ||
+      !isSessionSocket(session, currentUserId, ws) ||
+      !isSessionSocket(session, toId, target?.socket) ||
+      toId === currentUserId ||
+      !target ||
+      isBlocked(currentUserId, toId) ||
+      !["audio", "video", "screen"].includes(callType)
+    ) return;
+    if (!allowAction(currentUserId, "call-request", 5, 60_000)) {
+      safeSend(ws, { type: "call-response", sessionId, accepted: false, reason: "Too many call requests. Please wait before trying again." });
+      return;
     }
+    if (activeCalls.has(sessionId)) {
+      safeSend(ws, { type: "call-response", sessionId, accepted: false, reason: "This session is already handling a call." });
+      return;
+    }
+    activeCalls.set(sessionId, { callerId: currentUserId, calleeId: toId, callType, status: "ringing" });
+    safeSend(target.socket, {
+      type: "call-request",
+      sessionId,
+      fromId: currentUserId,
+      fromName: users.get(currentUserId)?.name || "Anonymous",
+      fromAvatar: users.get(currentUserId)?.avatar || null,
+      callType
+    });
+    break;
+  }
+  case "call-cancel": {
+    const { sessionId } = data;
+    const call = activeCalls.get(sessionId);
+    const session = sessions.get(sessionId);
+    if (
+      !currentUserId ||
+      users.get(currentUserId)?.socket !== ws ||
+      !session ||
+      !call ||
+      call.status !== "ringing" ||
+      call.callerId !== currentUserId ||
+      !isSessionSocket(session, currentUserId, ws)
+    ) return;
+    const target = users.get(call.calleeId);
+    if (!target || !isSessionSocket(session, call.calleeId, target.socket)) return;
+    activeCalls.delete(sessionId);
+    safeSend(target.socket, { type: "call-cancelled", sessionId, fromId: currentUserId });
     break;
   }
   case "call-response": {
-    const { toId, accept } = data;
+    const { sessionId, toId, accept } = data;
+    const call = activeCalls.get(sessionId);
+    const session = sessions.get(sessionId);
     const target = users.get(toId);
-    if (target) {
-      safeSend(target.socket, { type: "call-response", fromId: currentUserId, accept });
+    if (
+      !currentUserId ||
+      users.get(currentUserId)?.socket !== ws ||
+      !session ||
+      !call ||
+      call.status !== "ringing" ||
+      call.calleeId !== currentUserId ||
+      call.callerId !== toId ||
+      !isSessionSocket(session, currentUserId, ws) ||
+      !isSessionSocket(session, toId, target?.socket) ||
+      !target
+    ) return;
+    if (accept === true) {
+      call.status = "accepted";
+      safeSend(target.socket, { type: "call-response", sessionId, fromId: currentUserId, accepted: true, callType: call.callType });
+    } else {
+      activeCalls.delete(sessionId);
+      safeSend(target.socket, { type: "call-response", sessionId, fromId: currentUserId, accepted: false, reason: "Call declined." });
     }
     break;
   }
@@ -473,6 +603,8 @@ switch (data.type) {
     };
 
     broadcastToSession(sessionId, payload);
+    totalMessagesRelayed += 1;
+    broadcastRelayStats();
 
     // Self destruct timer (server side sync)
     const delay = expiresAt ? Number(expiresAt) - Date.now() : Number(selfDestruct || 0);
@@ -517,6 +649,8 @@ switch (data.type) {
   /* ========== END SESSION ========== */
   case "end-session": {
     const { sessionId } = data;
+    const session = sessions.get(sessionId);
+    if (!currentUserId || users.get(currentUserId)?.socket !== ws || !isSessionSocket(session, currentUserId, ws)) return;
 
     broadcastToSession(sessionId, {
       type: "session-ended",
@@ -524,6 +658,7 @@ switch (data.type) {
     });
 
     sessions.delete(sessionId);
+    activeCalls.delete(sessionId);
     console.log("Session ended:", sessionId);
     break;
   }
@@ -624,6 +759,8 @@ switch (data.type) {
         if (u) safeSend(u.socket, payload);
       }
     });
+    totalMessagesRelayed += 1;
+    broadcastRelayStats();
     const delay = expiresAt ? Number(expiresAt) - Date.now() : Number(selfDestruct || 0);
     if (delay > 0) {
       setTimeout(() => {
@@ -690,9 +827,11 @@ const user = users.get(currentUserId);
           broadcastToSession(sid, { type: "session-ended", sessionId: sid });
         }
         sessions.delete(sid);
+        activeCalls.delete(sid);
       }
     }
     broadcastRandomCount();
+    broadcastRelayStats();
     console.log("Disconnected:", currentUserId);
   }
 }
