@@ -10,28 +10,90 @@ const path = require("path");
 
 const PORT = process.env.PORT || 10000;
 let totalMessagesRelayed = 0;
+const publicFiles = new Set(["index.html", "style.css", "app.js", "background.mp4", "logo.gif"]);
+const contentTypes = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mp4": "video/mp4",
+  ".gif": "image/gif"
+};
 
 const server = http.createServer((req, res) => {
-// Serve static files (HTML, CSS, JS)
-let filePath = path.join(__dirname, req.url === "/" ? "index.html" : req.url);
-const ext = path.extname(filePath);
-let contentType = "text/html";
-
-if (ext === ".js") contentType = "text/javascript";
-else if (ext === ".css") contentType = "text/css";
-else if (ext === ".mp4") contentType = "video/mp4";
-
-fs.readFile(filePath, (err, content) => {
-if (err) {
-res.writeHead(200, { "Content-Type": "text/plain" });
-res.end("ShadowChat Relay Online");
-} else {
-res.writeHead(200, { "Content-Type": contentType });
-res.end(content, "utf-8");
+if (req.method !== "GET" && req.method !== "HEAD") {
+  res.writeHead(405, { Allow: "GET, HEAD" });
+  res.end();
+  return;
 }
+
+let pathname;
+try {
+  pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname);
+} catch {
+  res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Invalid request path");
+  return;
+}
+
+const requestedFile = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+if (requestedFile.includes("\0") || !publicFiles.has(requestedFile)) {
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not found");
+  return;
+}
+
+const filePath = path.join(__dirname, requestedFile);
+fs.stat(filePath, (statError, fileInfo) => {
+  if (statError || !fileInfo.isFile()) {
+    res.writeHead(statError && statError.code === "ENOENT" ? 404 : 500, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store"
+    });
+    res.end(statError && statError.code === "ENOENT" ? "Not found" : "Could not read requested file");
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentTypes[path.extname(filePath)] || "application/octet-stream",
+    "Content-Length": fileInfo.size,
+    "Cache-Control": requestedFile === "background.mp4" || requestedFile === "logo.gif"
+      ? "public, max-age=3600"
+      : "no-cache",
+    "X-Content-Type-Options": "nosniff"
+  });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+
+  const fileStream = fs.createReadStream(filePath);
+  fileStream.on("error", (error) => {
+    console.error("Static file read failed:", error);
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Could not read requested file");
+    } else {
+      res.destroy(error);
+    }
+  });
+  fileStream.pipe(res);
 });
 });
 const wss = new WebSocket.Server({ server });
+
+const heartbeatTimer = setInterval(() => {
+  wss.clients.forEach((client) => {
+    if (client.readyState !== WebSocket.OPEN) return;
+    if (client.isAlive === false) {
+      client.terminate();
+      return;
+    }
+    client.isAlive = false;
+    client.ping();
+  });
+}, 30000);
+heartbeatTimer.unref();
+wss.on("close", () => clearInterval(heartbeatTimer));
 
 /* ================= STATE ================= */
 
@@ -180,6 +242,10 @@ wss.on("connection", (ws) => {
 console.log("New connection");
 
 let currentUserId = null;
+ws.isAlive = true;
+ws.on("pong", () => {
+  ws.isAlive = true;
+});
 
 ws.on("message", (message) => {
 let data;
